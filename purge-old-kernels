@@ -20,7 +20,7 @@
 #    You should have received a copy of the GNU General Public License
 #    along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-export VERSION=1.9
+export VERSION=1.13
 
 SCRIPT="$(basename "$0")"
 export DEBIAN_FRONTEND=noninteractive
@@ -139,12 +139,19 @@ version_of_pkg() {
    echo "$v"
 }
 
+# Is this kernel version the currently running one? Proxmox signed kernels
+# carry a -signed suffix in the package name that uname -r does not include
+# (proxmox-kernel-7.0.14-29-pve-signed runs as 7.0.14-29-pve)
+is_running_kernel() {
+   [ "$1" = "$RUNNING_KERNEL" ] || [ "${1%-signed}" = "$RUNNING_KERNEL" ]
+}
+
 # Installed kernel packages (iI/iF/iU/hi...): from dpkg, not from /boot,
 # so kernels in a half-configured state or without their vmlinuz file in
 # /boot are still seen and can be purged.
 get_installed_kernel_pkgs() {
    dpkg-query -W -f='${binary:Package}\t${db:Status-Abbrev}\n' 2>/dev/null |
-      awk -F'\t' '$1 ~ /^(linux-image(-unsigned)?|proxmox-kernel)-[0-9]/ && $2 ~ /^[rph ]*i/ {print $1}' |
+      awk -F'\t' '$1 ~ /^(linux-image(-unsigned)?|proxmox-kernel)-[0-9]+\.[0-9]+\.[0-9]+/ && $2 ~ /^[rph ]*i/ {print $1}' |
       sort -u
 }
 
@@ -154,7 +161,7 @@ show_installed_kernels () {
    while IFS= read -r pkg; do
       [ -n "$pkg" ] || continue
       v=$(version_of_pkg "$pkg")
-      if [ "$v" = "$RUNNING_KERNEL" ]; then
+      if is_running_kernel "$v"; then
          echo -e "  ${BLUE}$v [running]${NC}"
       else
          echo "  $v"
@@ -231,10 +238,28 @@ ALL_VERSIONS=$(for pkg in $INSTALLED_KERNEL_PKGS; do version_of_pkg "$pkg"; done
 # takes one of those slots (the oldest of the newest $KEEP is dropped);
 # no extra kernels are kept.
 NEWEST_VERSIONS=$(echo "$ALL_VERSIONS" | tail -n "$KEEP")
-if echo "$NEWEST_VERSIONS" | grep -qxF "$RUNNING_KERNEL"; then
+
+# The running kernel as an INSTALLED version (handle the -signed suffix of
+# Proxmox kernels: package 7.0.14-29-pve-signed runs as 7.0.14-29-pve).
+# If the running kernel is not among the installed ones, keep its uname -r
+# version anyway (never purge what we cannot identify).
+RUNNING_VERSION=""
+for v in $ALL_VERSIONS; do
+   is_running_kernel "$v" && RUNNING_VERSION="$v"
+done
+if [ -z "$RUNNING_VERSION" ]; then
+   echo -e "${YELLOW}WARNING: running kernel $RUNNING_KERNEL is not among installed kernel packages.${NC}" >&2
+   RUNNING_VERSION="$RUNNING_KERNEL"
+fi
+
+# Kernels to keep: EXACTLY $KEEP kernels total, ALWAYS including the
+# running one. If the running kernel is not among the newest $KEEP, it
+# takes one of those slots (the oldest of the newest $KEEP is dropped);
+# no extra kernels are kept.
+if echo "$NEWEST_VERSIONS" | grep -qxF "$RUNNING_VERSION"; then
    KEEP_VERSIONS="$NEWEST_VERSIONS"
 else
-   KEEP_VERSIONS=$( { [ "$KEEP" -gt 1 ] && echo "$NEWEST_VERSIONS" | tail -n $((KEEP-1)); echo "$RUNNING_KERNEL"; } | sort -uV)
+   KEEP_VERSIONS=$( { [ "$KEEP" -gt 1 ] && echo "$NEWEST_VERSIONS" | tail -n $((KEEP-1)); echo "$RUNNING_VERSION"; } | sort -uV)
 fi
 
 # Candidates: installed versions not in the keep set
@@ -247,25 +272,66 @@ done
 # Full list of installed linux/proxmox packages (single dpkg-query pass)
 ALL_PKGS=$(dpkg-query -W -f='${binary:Package}\n' 2>/dev/null | grep -E '^(linux|proxmox)-' | sort -u)
 
+# Installed METAPACKAGES that anchor kernel installations: they must NEVER
+# be removed by this script, directly or as a dependency cascade. Kernels
+# whose purge would drag them are kept instead.
+METAS=$(echo "$ALL_PKGS" |
+   grep -E '^proxmox-(default-kernel|ve(-[a-z0-9.]+)?|kernel-[0-9]+(\.[0-9]+)?$|headers-[0-9]+(\.[0-9]+)?$)' |
+   grep -vE '^proxmox-kernel-[0-9]+.*-[a-z]' || true)
+METAS="$METAS
+$(echo "$ALL_PKGS" | grep -E '^linux-(image|headers)-(unsigned-)?(generic|virtual|oem|lowlatency|rt)(-hwe-[0-9.]+)?$|^linux-(generic|virtual)(-hwe-[0-9.]+)?$|^linux-(image|headers)-(cloud-)?amd64$|^linux-image-oem-[0-9.]+$|^linux-image-extra-(generic|virtual)$|^linux-signed-(image|headers)-generic$' || true)"
+METAS=$(echo "$METAS" | sed '/^$/d' | sort -u)
+
+# Names that a simulated purge output may mention for a metapackage:
+# remove trailing '*' (auto-removal marker) so tokens match exactly.
+sim_meta_extras() {
+   # $1 = simulated apt-get output, $2 = packages being removed
+   echo "$1" | tr -s ' \t' '\n\n' | sed 's/\*$//' |
+      grep -xF -f <(echo "$METAS") | grep -vxF -f <(echo "$2") | sort -u || true
+}
+
 series_purged=""
 for c in $CANDIDATES; do
    [ -n "$c" ] || continue
+
+   # Defense in depth: never purge the running kernel
+   if is_running_kernel "$c"; then
+      echo -e "${RED}ERROR: refusing to purge the running kernel ($c). This should not happen.${NC}" >&2
+      exit 1
+   fi
+
    escaped_c=$(printf '%s\n' "$c" | sed 's/[][().^$*+?{}|]/\\&/g')
    # All packages belonging to that kernel version: image, headers, modules,
    # modules-extra, tools, buildinfo, hwe-headers/tools, dkms modules per-kernel...
-   PURGE="$PURGE $(echo "$ALL_PKGS" | grep -E "^(linux|proxmox)-.*-$escaped_c$" | tr "\n" " ")"
+   c_pkgs=$(echo "$ALL_PKGS" | grep -E "^(linux|proxmox)-.*-$escaped_c$")
 
    # Also packages of that version without flavour suffix (linux-hwe-x.y-headers/tools-z)
    base_c=$(echo "$c" | sed -E 's/-[a-z0-9.]+$//')
    escaped_base=$(printf '%s\n' "$base_c" | sed 's/[][().^$*+?{}|]/\\&/g')
-   PURGE="$PURGE $(echo "$ALL_PKGS" | grep -E "^linux-hwe-.*-${escaped_base}$" | tr "\n" " ")"
+   c_pkgs="$c_pkgs $(echo "$ALL_PKGS" | grep -E "^linux-hwe-.*-${escaped_base}$")"
+   c_pkgs=$(echo "$c_pkgs" | tr ' ' '\n' | sed '/^$/d')
+
+   if [ -n "$c_pkgs" ]; then
+      # Metapackage protection: if a SIMULATED purge of this kernel would
+      # also remove other packages (metas like proxmox-default-kernel,
+      # proxmox-ve, proxmox-kernel-x.y, linux-image-generic-hwe-*...),
+      # keep this kernel and warn: the metas must be upgraded/removed
+      # deliberately, never dragged by a purge.
+      sim_extra=$(sim_meta_extras "$(apt-get -s remove --purge $c_pkgs 2>/dev/null || true)" "$c_pkgs")
+      if [ -n "$sim_extra" ]; then
+         echo -e "${YELLOW}Keeping $c: purging it would also remove (metapackage dependencies): $(echo "$sim_extra" | tr '\n' ' ')${NC}"
+         continue
+      fi
+   fi
+
+   PURGE="$PURGE $c_pkgs"
 
    # If after this purge no kernel of series x.y remains installed,
    # also purge the series meta packages (linux-hwe-x.y-*, proxmox-kernel-x.y)
    SERIES=$(echo "$c" | cut -d. -f1-2)
    if ! echo "$series_purged" | grep -qxF "$SERIES"; then
       escaped_series=$(printf '%s\n' "$SERIES" | sed 's/[.]/\\&/g')
-      remaining_in_series=$({ echo "$ALL_VERSIONS"; echo "$RUNNING_KERNEL"; } |
+      remaining_in_series=$({ echo "$ALL_VERSIONS"; echo "$RUNNING_VERSION"; } |
          grep -E "^${escaped_series}\." | grep -vxF -f <(echo "$CANDIDATES") || true)
       if [ -z "$remaining_in_series" ]; then
          if echo "$c" | grep -q pve; then
@@ -299,11 +365,24 @@ fi
 # Deduplicate the purge list
 PURGE=$(echo $PURGE | tr ' ' '\n' | sed '/^$/d' | sort -u | tr '\n' ' ')
 
+# Final safety net: simulate the WHOLE combined purge; even if every
+# candidate passed its individual check, combinations can still cascade.
+# If any metapackage would be dragged, abort without purging anything.
+if [ "$DRY_RUN" != true ] && [ -n "$METAS" ]; then
+   sim_extra=$(sim_meta_extras "$(apt-get -s remove --purge $PURGE 2>/dev/null || true)" "$PURGE")
+   if [ -n "$sim_extra" ]; then
+      echo -e "${RED}ABORTING: the purge would also remove metapackages: $(echo "$sim_extra" | tr '\n' ' ')${NC}" >&2
+      echo -e "${RED}Nothing has been purged. Review the --keep value or upgrade the metapackages first.${NC}" >&2
+      exit 1
+   fi
+fi
+
 # Purge old installed kernels
 # shellcheck disable=SC2086
 run_apt remove --purge $(echo $PURGE)
 
 # Clean module directories that no longer belong to any installed kernel
 MODULES_KEEP_LIST="$ALL_VERSIONS
+$RUNNING_VERSION
 $RUNNING_KERNEL"
 clean_old_kernel_modules "$MODULES_KEEP_LIST"
